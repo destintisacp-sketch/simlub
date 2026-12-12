@@ -475,6 +475,31 @@
                     <div id="sop-status-box" class="p-3 rounded-xl text-xs font-medium flex items-center gap-2 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"></div>
                 </div>
 
+                <div class="p-4 rounded-2xl bg-slate-950 border border-sky-500/30 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 class="text-sm font-bold text-white">Sensor ESP32 (USB/Serial)</h3>
+                            <p id="esp32-status" role="status" aria-live="polite" class="text-xs text-slate-400 mt-1">Belum terhubung</p>
+                        </div>
+                        <div class="flex gap-2">
+                            <button type="button" id="esp32-connect-btn" onclick="connectEsp32Sensor()" class="px-3 py-2 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-200 text-xs font-bold hover:bg-sky-500/25">Hubungkan ESP32</button>
+                            <button type="button" id="esp32-disconnect-btn" onclick="disconnectEsp32Sensor()" class="hidden px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold hover:bg-slate-700">Putuskan</button>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3 text-xs">
+                        <div class="rounded-xl bg-slate-900 border border-slate-800 p-3">
+                            <p class="text-slate-400">Suhu sensor</p>
+                            <p id="esp32-temperature" class="mt-1 font-mono font-bold text-teal-300">-- °C</p>
+                        </div>
+                        <div class="rounded-xl bg-slate-900 border border-slate-800 p-3">
+                            <p class="text-slate-400">Kelembapan</p>
+                            <p id="esp32-humidity" class="mt-1 font-mono font-bold text-teal-300">-- %</p>
+                        </div>
+                    </div>
+                    <p class="text-[11px] leading-relaxed text-slate-400">Perlu Chrome/Edge desktop dan koneksi HTTPS. Data hanya tampil selama sesi ini dan belum masuk logbook. Sensor adalah pemantauan, bukan pengganti alat terkalibrasi; suhu hanya dapat disalin saat parameter SOP aktif berupa suhu.</p>
+                    <button type="button" onclick="applyEsp32Temperature()" class="w-full py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-white hover:bg-slate-700">Salin suhu terbaru ke nilai SOP</button>
+                </div>
+
                 <button type="button" onclick="confirmSop()" class="w-full py-3 bg-gradient-to-r from-teal-500 to-emerald-400 hover:from-teal-400 hover:to-emerald-300 text-slate-950 font-extrabold rounded-xl text-sm shadow-lg shadow-teal-500/20 transition flex items-center justify-center gap-2">
                     <i data-lucide="shield-check" class="w-4 h-4"></i> Validasi SOP & Lanjut ke Computer Vision
                 </button>
@@ -1562,6 +1587,9 @@
             relVisionVal: null,
             calibrationApplied: false,
             calibrationWarn: '',
+            sensorPort: null,
+            sensorReader: null,
+            sensorReading: null,
             cameraStream: null,
             cameraSimMode: false,
             cameraSimTick: null,
@@ -2080,6 +2108,151 @@
             } catch (err) {
                 showToast('Gagal memuat konfigurasi mata kuliah.', 'error');
             }
+        }
+
+        function setEsp32ConnectionStatus(message, connected = false) {
+            const status = document.getElementById('esp32-status');
+            const connectButton = document.getElementById('esp32-connect-btn');
+            const disconnectButton = document.getElementById('esp32-disconnect-btn');
+            if (status) {
+                status.textContent = message;
+                status.className = `text-xs mt-1 ${connected ? 'text-emerald-300' : 'text-slate-400'}`;
+            }
+            if (connectButton) connectButton.classList.toggle('hidden', connected);
+            if (disconnectButton) disconnectButton.classList.toggle('hidden', !connected);
+        }
+
+        function handleEsp32SerialLine(line) {
+            if (line.length > 256) {
+                state.sensorReading = null;
+                setEsp32ConnectionStatus('Paket sensor terlalu panjang; data diabaikan.', true);
+                return;
+            }
+            try {
+                const packet = JSON.parse(line);
+                if (typeof packet.error === 'string') {
+                    state.sensorReading = null;
+                    setEsp32ConnectionStatus('Sensor gagal dibaca; periksa DHT22 dan kabelnya.', true);
+                    return;
+                }
+                const temperature = packet.temperature_c;
+                const humidity = packet.humidity_pct;
+                if (typeof temperature !== 'number' || typeof humidity !== 'number' ||
+                    !Number.isFinite(temperature) || !Number.isFinite(humidity) ||
+                    temperature < -20 || temperature > 80 || humidity < 0 || humidity > 100) {
+                    state.sensorReading = null;
+                    setEsp32ConnectionStatus('Data sensor di luar format atau rentang yang diizinkan.', true);
+                    return;
+                }
+
+                state.sensorReading = { temperature, humidity, receivedAt: Date.now() };
+                document.getElementById('esp32-temperature').textContent = `${temperature.toFixed(1)} °C`;
+                document.getElementById('esp32-humidity').textContent = `${humidity.toFixed(1)} %`;
+                setEsp32ConnectionStatus(`Terhubung • data diterima ${new Date().toLocaleTimeString('id-ID')}`, true);
+            } catch (err) {
+                state.sensorReading = null;
+                setEsp32ConnectionStatus('Terhubung • menunggu baris JSON dari sensor.', true);
+            }
+        }
+
+        async function readEsp32Serial(port) {
+            let reader = null;
+            try {
+                if (!port.readable) throw new Error('Port serial tidak menyediakan data masuk.');
+                reader = port.readable.getReader();
+                state.sensorReader = reader;
+                const decoder = new TextDecoder();
+                let buffer = '';
+                while (state.sensorPort === port) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    if (buffer.length > 2048) buffer = buffer.slice(-2048);
+                    let newline = buffer.indexOf('\n');
+                    while (newline !== -1) {
+                        const line = buffer.slice(0, newline).trim();
+                        buffer = buffer.slice(newline + 1);
+                        if (line) handleEsp32SerialLine(line);
+                        newline = buffer.indexOf('\n');
+                    }
+                }
+            } catch (err) {
+                if (state.sensorPort === port) {
+                    showToast('Koneksi sensor terputus: ' + (err.message || 'kesalahan serial.'), 'error');
+                }
+            } finally {
+                if (reader) {
+                    try { reader.releaseLock(); } catch (err) {}
+                }
+                if (state.sensorPort === port) {
+                    state.sensorPort = null;
+                    state.sensorReader = null;
+                    try {
+                        await port.close();
+                    } catch (err) {
+                        showToast('Port serial tidak dapat ditutup dengan normal.', 'error');
+                    }
+                    setEsp32ConnectionStatus('Belum terhubung');
+                }
+            }
+        }
+
+        async function connectEsp32Sensor() {
+            if (!window.isSecureContext || !navigator.serial) {
+                showToast('Web Serial memerlukan Chrome/Edge desktop pada HTTPS atau localhost.', 'error');
+                return;
+            }
+            let port = null;
+            let opened = false;
+            try {
+                port = await navigator.serial.requestPort();
+                await port.open({ baudRate: 115200 });
+                opened = true;
+                if (!port.readable) throw new Error('Port serial tidak menyediakan data masuk.');
+                state.sensorPort = port;
+                state.sensorReading = null;
+                document.getElementById('esp32-temperature').textContent = '-- °C';
+                document.getElementById('esp32-humidity').textContent = '-- %';
+                setEsp32ConnectionStatus('Terhubung • menunggu data sensor.', true);
+                showToast('ESP32 terhubung. Data sensor akan diperbarui otomatis.', 'success');
+                opened = false;
+                readEsp32Serial(port);
+            } catch (err) {
+                if (port && opened && state.sensorPort !== port) {
+                    try {
+                        await port.close();
+                    } catch (closeError) {
+                        showToast('Port serial gagal ditutup setelah koneksi tidak berhasil.', 'error');
+                    }
+                }
+                showToast('Gagal menghubungkan ESP32: ' + (err.message || 'izin port tidak diberikan.'), 'error');
+            }
+        }
+
+        async function disconnectEsp32Sensor() {
+            const reader = state.sensorReader;
+            if (!reader) return;
+            try {
+                await reader.cancel();
+            } catch (err) {
+                showToast('Koneksi serial tidak dapat dihentikan dengan normal.', 'error');
+            }
+        }
+
+        function applyEsp32Temperature() {
+            const reading = state.sensorReading;
+            if (!reading || Date.now() - reading.receivedAt > 15000) {
+                showToast('Belum ada data suhu ESP32 yang terbaru (maksimal 15 detik).', 'error');
+                return;
+            }
+            const label = document.getElementById('sop-input-label').textContent.toLowerCase();
+            if (!label.includes('suhu') || !label.includes('°c')) {
+                showToast('Sensor ini hanya mengukur suhu, bukan parameter SOP yang sedang dipilih.', 'error');
+                return;
+            }
+            document.getElementById('sop-input-val').value = reading.temperature.toFixed(1);
+            checkSopStatus();
+            showToast('Suhu disalin. Bandingkan dengan alat referensi terkalibrasi sebelum validasi SOP.', 'info');
         }
 
         function checkSopStatus() {
